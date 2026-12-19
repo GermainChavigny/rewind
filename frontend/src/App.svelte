@@ -63,7 +63,7 @@
 <svelte:window onkeydown={(e) => tv.onKey(e)} onclickcapture={click} onmousemove={moved} onpointerover={hoverTick} />
 
 <div class="video">
-  <div class="youtube"><div bind:this={youtube}></div></div>
+  <div class="youtube" bind:this={youtube}></div>
   <video class="intro" class:hidden={!tv.intro} src="/video/intro.webm" autoplay loop muted playsinline></video>
   <!-- svelte-ignore a11y_media_has_caption (tracks are added by lib/movie) -->
   <video class="movie" class:hidden={!movie.active} class:crop={movie.fit === 'cover'} bind:this={video} playsinline></video>

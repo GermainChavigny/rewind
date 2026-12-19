@@ -22,6 +22,7 @@ import { buildKeyLookup, channelNumber, type Action } from './keymap';
 import { advisor } from './advisor.svelte';
 import { changeDarkness, shiftTime, stepToVolume, volumeToStep, VOLUME_STEPS } from './levels';
 import { library } from './library.svelte';
+import { catchPageErrors, tvLog } from './log';
 import { movie } from './movie.svelte';
 import { search, type SearchKind } from './search.svelte';
 import { wakeAudio } from './sound';
@@ -35,6 +36,9 @@ const ALARM_CHECK_MS = 4000;
 const WEATHER_REFRESH_MS = 15 * 60 * 1000;
 const OPEN_LIBRARY_MS = 900; // let the grid show the library channel first
 const REPORT_MS = 120; // groups quick changes (typing) before telling the phones
+/** The YouTube player is beyond repair: the page reloads, at most once in that delay. */
+const RELOAD_GUARD_MS = 10 * 60 * 1000;
+const RELOAD_KEY = 'rewind.reload';
 const MAX_TEXT = 80;
 
 export type Osd = 'volume' | 'alarm' | null;
@@ -97,6 +101,7 @@ class Tv {
   // --- boot -------------------------------------------------------------------
 
   async init(): Promise<void> {
+    catchPageErrors();
     setInterval(() => (this.now = new Date()), 1000);
     setInterval(() => void learn.pending().then((r) => (this.learning = r.action)).catch(() => {}), 1000);
     this.listenEvents();
@@ -112,6 +117,7 @@ class Tv {
     }
     // Boot: the intro video alone, no channel grid over it.
     if (this.firstRun) this.overlay = 'setup';
+    this.resumeAfterReload();
     this.reportToPhones();
     setInterval(() => this.checkAlarm(), ALARM_CHECK_MS);
     void this.refreshWeather();
@@ -175,7 +181,38 @@ class Tv {
         setTimeout(() => this.youtube?.next(), 1500);
       },
       onPausedChange: (paused) => (this.paused = paused),
+      onBroken: (channel) => this.reloadPage(channel),
     });
+  }
+
+  /**
+   * The "invisible reboot": the YouTube player is broken even when rebuilt, so
+   * the page reloads and tunes the same channel again. Not twice in a row: the
+   * second time, the network or YouTube itself is down, the card says so.
+   */
+  private reloadPage(channel: Channel): void {
+    const last = JSON.parse(sessionStorage.getItem(RELOAD_KEY) ?? '{}') as { at?: number };
+    if (last.at && Date.now() - last.at < RELOAD_GUARD_MS) {
+      tvLog('error', 'youtube: still broken after a page reload, giving up');
+      this.showDifficulty('difficulties.video');
+      return;
+    }
+    tvLog('warning', `youtube: reloading the page to recover (channel ${channel.id})`);
+    sessionStorage.setItem(RELOAD_KEY, JSON.stringify({ at: Date.now(), channel: channel.id }));
+    location.reload();
+  }
+
+  /** After reloadPage(): back on the channel that was playing. */
+  private resumeAfterReload(): void {
+    const saved = JSON.parse(sessionStorage.getItem(RELOAD_KEY) ?? '{}') as { at?: number; channel?: string };
+    if (!saved.channel) return;
+    // Keep the time (the reload guard), forget the channel.
+    sessionStorage.setItem(RELOAD_KEY, JSON.stringify({ at: saved.at }));
+    const index = this.channels.findIndex((c) => c.id === saved.channel);
+    if (index >= 0) {
+      tvLog('info', `youtube: page reloaded, tuning ${saved.channel} again`);
+      this.selectChannel(index + 1);
+    }
   }
 
   attachMovie(video: HTMLVideoElement): void {

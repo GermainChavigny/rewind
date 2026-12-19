@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+from typing import Literal
+
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
@@ -103,3 +106,21 @@ def get_alarm(ctx: AppContext = Depends(require("alarm"))) -> dict:
 def put_alarm(body: Alarm, ctx: AppContext = Depends(require("alarm"))) -> dict:
     ctx.db.set_kv("alarm", body.model_dump())
     return body.model_dump()
+
+
+# --- TV log -------------------------------------------------------------------------
+# The TV page reports what goes wrong on its side (YouTube player, JS errors): the
+# lines land in the backend log (journalctl --user -u rewind), kept across reboots.
+
+tv_log = logging.getLogger("rewind.tv")
+
+
+class TvLogLine(BaseModel):
+    level: Literal["info", "warning", "error"] = "info"
+    message: str = Field(max_length=2000)
+
+
+@router.post("/log")
+def post_log(body: TvLogLine) -> dict:
+    tv_log.log(logging.getLevelName(body.level.upper()), "%s", body.message)
+    return {"ok": True}

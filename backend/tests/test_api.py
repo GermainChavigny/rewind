@@ -196,3 +196,12 @@ def test_weather_shows_what_is_coming():
     assert at(20) == "eve0@12-21 mor1@13-09 aft1@13-15"
     assert at(23, 10) == "eve0@12-23 mor1@13-09 aft1@13-15"
     assert at(2) == "mor0@12-09 aft0@12-15 eve0@12-21"
+
+
+def test_tv_log(make_client, caplog):
+    client = make_client()
+    with caplog.at_level("INFO", logger="rewind.tv"):
+        res = client.post("/api/log", json={"level": "warning", "message": "yt stuck"})
+    assert res.status_code == 200
+    assert ("rewind.tv", 30, "yt stuck") in caplog.record_tuples
+    assert client.post("/api/log", json={"level": "debug", "message": "x"}).status_code == 422

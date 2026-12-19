@@ -7,9 +7,14 @@
  * - Progress is saved every 2.5 s while playing (unless the channel has
  *   `save_progress = false`, e.g. news: those always restart from the top).
  * - Unavailable videos (YouTube errors) are skipped.
+ * - Self-healing: an embedded player left idle for hours goes stale (it then
+ *   errors or shows a frozen picture). A player idle that long is rebuilt before
+ *   use, and a channel that does not start in time (or only errors) gets a fresh
+ *   player; if that fails too, `onBroken` lets the page reload itself.
  */
 
 import { api, type Channel, type PlaylistProgress } from './api';
+import { tvLog } from './log';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 declare global {
@@ -24,23 +29,59 @@ const PLAYING = 1;
 const ENDED = 0;
 const PAUSED = 2;
 
+/** A channel must reach "playing" within this delay, or the player is rebuilt. */
+const START_TIMEOUT_MS = 15_000;
+/** A player that has not played for that long is rebuilt before use. */
+const STALE_AFTER_MS = 3 * 60 * 60 * 1000;
+/** That many errors in a row without anything playing: the player is broken, not the videos. */
+const MAX_ERRORS_IN_A_ROW = 3;
+/** Loading the IFrame API (script + player iframe) gives up after this delay. */
+const API_TIMEOUT_MS = 20_000;
+
 let apiReady: Promise<void> | null = null;
 
+/** The IFrame API script; a failed load (no network yet at boot) is retried next time. */
 function loadApi(): Promise<void> {
-  apiReady ??= new Promise((resolve) => {
+  apiReady ??= new Promise<void>((resolve, reject) => {
     if (window.YT?.Player) return resolve();
     window.onYouTubeIframeAPIReady = () => resolve();
     const tag = document.createElement('script');
     tag.src = 'https://www.youtube.com/iframe_api';
+    tag.onerror = () => {
+      tag.remove();
+      reject(new Error('the YouTube IFrame API script did not load'));
+    };
     document.head.appendChild(tag);
+  }).catch((e: unknown) => {
+    apiReady = null;
+    throw e;
   });
   return apiReady;
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${what}: not ready after ${ms / 1000} s`)), ms);
+    promise.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e: unknown) => {
+        clearTimeout(timer);
+        reject(e instanceof Error ? e : new Error(String(e)));
+      },
+    );
+  });
+}
+
 export interface YouTubeEvents {
+  /** A video is unavailable (it is skipped). */
   onError: (code: number) => void;
   /** Paused by the user (not buffering, not ended). */
   onPausedChange: (paused: boolean) => void;
+  /** Even a fresh player does not play: only reloading the page may help. */
+  onBroken: (channel: Channel, reason: string) => void;
 }
 
 export class YouTubeChannel {
@@ -52,14 +93,29 @@ export class YouTubeChannel {
   private saveTimer: ReturnType<typeof setInterval> | null = null;
   private loadSeq = 0;
   private suspended = false;
+  /** When the player last played (or was built): a long-idle player is rebuilt. */
+  private lastActive = Date.now();
+  private watchdog: ReturnType<typeof setTimeout> | null = null;
+  private errorsInARow = 0;
+  /** The current channel already got a fresh player (next failure: onBroken). */
+  private rebuilt = false;
 
+  /** `host` receives the player's iframe (and a new one when it is rebuilt). */
   constructor(
-    element: HTMLElement,
+    private host: HTMLElement,
     private events: YouTubeEvents,
   ) {
-    this.ready = loadApi().then(
+    this.ready = this.build();
+    this.ready.catch(() => {}); // reported when a channel needs it
+  }
+
+  private build(): Promise<void> {
+    this.lastActive = Date.now();
+    const ready = loadApi().then(
       () =>
         new Promise<void>((resolve) => {
+          const element = document.createElement('div');
+          this.host.replaceChildren(element);
           this.player = new window.YT.Player(element, {
             width: '100%',
             height: '100%',
@@ -76,24 +132,57 @@ export class YouTubeChannel {
             events: {
               onReady: () => resolve(),
               onStateChange: (e: any) => this.onState(e.data),
-              onError: (e: any) => this.events.onError(e.data),
+              onError: (e: any) => this.onPlayerError(e.data),
             },
           });
         }),
     );
+    return withTimeout(ready, API_TIMEOUT_MS, 'YouTube player');
+  }
+
+  /** Throw the player away and build a new one (a fresh YouTube session). */
+  private rebuild(reason: string): Promise<void> {
+    tvLog('warning', `youtube: rebuilding the player (${reason})`);
+    this.stopSaving();
+    this.disarm();
+    try {
+      this.player?.destroy?.();
+    } catch {
+      /* a broken player may throw: it goes away anyway */
+    }
+    this.player = null;
+    this.ready = this.build();
+    this.ready.catch(() => {});
+    return this.ready;
   }
 
   /** Tune to a channel: resume its playlist where we left it. */
   async play(channel: Channel): Promise<void> {
+    if (channel.id !== this.channel?.id) this.rebuilt = false;
+    return this.load(channel);
+  }
+
+  private async load(channel: Channel): Promise<void> {
     const seq = ++this.loadSeq;
     this.suspended = false;
     this.stopSaving();
+    this.disarm();
+    this.errorsInARow = 0;
     this.channel = channel;
     this.currentVideo = null;
     this.progress = channel.save_progress
       ? await api.progress(channel.playlist_id!).catch(() => ({}))
       : {};
-    await this.ready;
+    if (seq !== this.loadSeq) return;
+    const idle = Date.now() - this.lastActive;
+    if (idle > STALE_AFTER_MS) void this.rebuild(`idle for ${Math.round(idle / 60_000)} min`);
+    try {
+      await this.ready;
+    } catch (e) {
+      if (seq !== this.loadSeq) return;
+      tvLog('error', `youtube: ${e instanceof Error ? e.message : String(e)}`);
+      return this.recover('the player did not load');
+    }
     if (seq !== this.loadSeq) return; // zapped again meanwhile
     // YouTube quirk (worked around in v1 too): loading a playlist while another
     // one plays can keep playing a video of the OLD playlist. Stop first.
@@ -107,22 +196,72 @@ export class YouTubeChannel {
       startSeconds: this.progress.position ?? 0,
     });
     this.player.setPlaybackQuality?.('hd720');
+    this.arm(`channel ${channel.id} did not start`);
+  }
+
+  /** Something went wrong with the current channel: a fresh player, then the page. */
+  private recover(reason: string): void {
+    const channel = this.channel;
+    if (!channel || this.suspended) return;
+    if (this.rebuilt) {
+      tvLog('error', `youtube: ${reason}, even with a fresh player`);
+      this.events.onBroken(channel, reason);
+      return;
+    }
+    tvLog('warning', `youtube: ${reason}`);
+    this.rebuilt = true;
+    void this.rebuild(reason)
+      .catch(() => {}) // load() reports it
+      .then(() => {
+        if (this.channel === channel && !this.suspended) return this.load(channel);
+      });
+  }
+
+  /** Expect "playing" soon, or recover. */
+  private arm(reason: string): void {
+    this.disarm();
+    this.watchdog = setTimeout(() => {
+      this.watchdog = null;
+      const state: unknown = this.player?.getPlayerState?.();
+      this.recover(`${reason} within ${START_TIMEOUT_MS / 1000} s (player state ${String(state)})`);
+    }, START_TIMEOUT_MS);
+  }
+
+  private disarm(): void {
+    if (this.watchdog) clearTimeout(this.watchdog);
+    this.watchdog = null;
+  }
+
+  private onPlayerError(code: number): void {
+    if (this.suspended) return;
+    this.errorsInARow++;
+    const video: string = this.player?.getVideoData?.().video_id ?? '?';
+    tvLog('warning', `youtube: error ${code} on video ${video} (channel ${this.channel?.id ?? '?'})`);
+    if (this.errorsInARow >= MAX_ERRORS_IN_A_ROW) {
+      this.errorsInARow = 0;
+      this.recover(`${MAX_ERRORS_IN_A_ROW} errors in a row (last: ${code})`);
+    } else {
+      this.events.onError(code);
+    }
   }
 
   /** Pause and stop reacting (another source, e.g. a movie, takes over). */
   suspend(): void {
+    this.disarm();
     this.suspended = true;
     this.pause();
     this.events.onPausedChange(false);
   }
 
   pause(): void {
+    this.disarm();
     this.player?.pauseVideo?.();
   }
 
   resume(): void {
     this.suspended = false;
     this.player?.playVideo?.();
+    if (this.channel) this.arm('play did not resume');
   }
 
   /** Playlist the player actually plays (debugging). */
@@ -158,8 +297,14 @@ export class YouTubeChannel {
       if (state === PLAYING) this.pause();
       return;
     }
-    if (state === PLAYING || state === PAUSED) this.events.onPausedChange(state === PAUSED);
+    if (state === PLAYING || state === PAUSED) {
+      this.events.onPausedChange(state === PAUSED);
+      this.disarm();
+    }
     if (state === PLAYING) {
+      this.lastActive = Date.now();
+      this.errorsInARow = 0;
+      this.rebuilt = false;
       this.player.unloadModule?.('captions');
       const videoId: string | undefined = this.player.getVideoData?.().video_id;
       if (!this.belongsToChannel(videoId)) {
