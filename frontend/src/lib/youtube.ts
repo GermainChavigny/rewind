@@ -6,7 +6,10 @@
  *   video we already started, we seek to where we left it.
  * - Progress is saved every 2.5 s while playing (unless the channel has
  *   `save_progress = false`, e.g. news: those always restart from the top).
- * - Unavailable videos (YouTube errors) are skipped.
+ * - Unavailable videos (YouTube errors) are skipped. A video whose owner
+ *   forbids embedding (error 150) gives no error at all when a playlist STARTS
+ *   on it: the player just stays "cued". Such a start is detected and the
+ *   playlist is loaded again from the next index.
  * - Self-healing: an embedded player left idle for hours goes stale (it then
  *   errors or shows a frozen picture). A player idle that long is rebuilt before
  *   use, and a channel that does not start in time (or only errors) gets a fresh
@@ -28,6 +31,7 @@ const SAVE_EVERY_MS = 2500;
 const PLAYING = 1;
 const ENDED = 0;
 const PAUSED = 2;
+const CUED = 5;
 
 /** A channel must reach "playing" within this delay, or the player is rebuilt. */
 const START_TIMEOUT_MS = 15_000;
@@ -37,6 +41,10 @@ const STALE_AFTER_MS = 3 * 60 * 60 * 1000;
 const MAX_ERRORS_IN_A_ROW = 3;
 /** Loading the IFrame API (script + player iframe) gives up after this delay. */
 const API_TIMEOUT_MS = 20_000;
+/** Still "cued" that long after loadPlaylist: the first video refused to start. */
+const BLOCKED_START_MS = 4_000;
+/** Next indexes tried when a playlist will not start (then the watchdog takes over). */
+const MAX_START_SKIPS = 10;
 
 let apiReady: Promise<void> | null = null;
 
@@ -99,6 +107,10 @@ export class YouTubeChannel {
   private errorsInARow = 0;
   /** The current channel already got a fresh player (next failure: onBroken). */
   private rebuilt = false;
+  /** Watches the start of a playlist for a video that refuses to start. */
+  private startCheck: ReturnType<typeof setInterval> | null = null;
+  private startIndex = 0;
+  private startSkips = 0;
 
   /** `host` receives the player's iframe (and a new one when it is rebuilt). */
   constructor(
@@ -145,6 +157,7 @@ export class YouTubeChannel {
     tvLog('warning', `youtube: rebuilding the player (${reason})`);
     this.stopSaving();
     this.disarm();
+    this.stopStartCheck();
     try {
       this.player?.destroy?.();
     } catch {
@@ -167,6 +180,7 @@ export class YouTubeChannel {
     this.suspended = false;
     this.stopSaving();
     this.disarm();
+    this.stopStartCheck();
     this.errorsInARow = 0;
     this.channel = channel;
     this.currentVideo = null;
@@ -189,14 +203,59 @@ export class YouTubeChannel {
     this.player.stopVideo();
     await new Promise((r) => setTimeout(r, 300));
     if (seq !== this.loadSeq) return;
+    this.startSkips = 0;
+    this.loadAt(seq, this.progress.video_index ?? 0, this.progress.position ?? 0);
+  }
+
+  /** Load the channel's playlist at `index` and watch it start. */
+  private loadAt(seq: number, index: number, startSeconds: number): void {
+    const channel = this.channel!;
+    this.startIndex = index;
     this.player.loadPlaylist({
       listType: 'playlist',
       list: channel.playlist_id,
-      index: this.progress.video_index ?? 0,
-      startSeconds: this.progress.position ?? 0,
+      index,
+      startSeconds,
     });
     this.player.setPlaybackQuality?.('hd720');
     this.arm(`channel ${channel.id} did not start`);
+    this.watchStart(seq);
+  }
+
+  /**
+   * A playlist that starts on a video blocked from embedding stays "cued" and
+   * fires no error: try the next index (no saved position: it is another video).
+   */
+  private watchStart(seq: number): void {
+    this.stopStartCheck();
+    let cuedFor = 0;
+    this.startCheck = setInterval(() => {
+      if (seq !== this.loadSeq || this.suspended) return this.stopStartCheck();
+      const state: unknown = this.player?.getPlayerState?.();
+      if (state !== CUED) {
+        cuedFor = 0; // loading, buffering or playing: onState takes it from here
+        return;
+      }
+      cuedFor += 1000;
+      if (cuedFor < BLOCKED_START_MS) return;
+      this.stopStartCheck();
+      if (this.startSkips >= MAX_START_SKIPS) {
+        tvLog('error', `youtube: channel ${this.channel?.id} would not start from ${MAX_START_SKIPS + 1} videos`);
+        return; // the watchdog recovers
+      }
+      this.startSkips++;
+      tvLog(
+        'warning',
+        `youtube: video at index ${this.startIndex} of channel ${this.channel?.id} would not start ` +
+          '(blocked from embedding?), trying the next one',
+      );
+      this.loadAt(seq, this.startIndex + 1, 0);
+    }, 1000);
+  }
+
+  private stopStartCheck(): void {
+    if (this.startCheck) clearInterval(this.startCheck);
+    this.startCheck = null;
   }
 
   /** Something went wrong with the current channel: a fresh player, then the page. */
@@ -248,6 +307,7 @@ export class YouTubeChannel {
   /** Pause and stop reacting (another source, e.g. a movie, takes over). */
   suspend(): void {
     this.disarm();
+    this.stopStartCheck();
     this.suspended = true;
     this.pause();
     this.events.onPausedChange(false);
@@ -302,6 +362,7 @@ export class YouTubeChannel {
       this.disarm();
     }
     if (state === PLAYING) {
+      this.stopStartCheck();
       this.lastActive = Date.now();
       this.errorsInARow = 0;
       this.rebuilt = false;
@@ -309,7 +370,7 @@ export class YouTubeChannel {
       const videoId: string | undefined = this.player.getVideoData?.().video_id;
       if (!this.belongsToChannel(videoId)) {
         // Still a video of the previous channel: force the requested playlist.
-        this.player.playVideoAt(this.progress.video_index ?? 0);
+        this.player.playVideoAt(this.startIndex);
         return;
       }
       if (videoId && videoId !== this.currentVideo) {
